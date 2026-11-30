@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT_DIR"
 
 PKG="opencartazero"
-VER="1.1.0"
+VER="1.1.1"
 ARCH="arm64"
 STAGE="build/staging-${PKG}"
 DEB_OUT="build/${PKG}_${VER}_${ARCH}.deb"
@@ -20,7 +20,7 @@ mkdir -p \
 
 cat > "$STAGE/DEBIAN/control" <<'EOF'
 Package: opencartazero
-Version: 1.1.0
+Version: 1.1.1
 Architecture: arm64
 Maintainer: Gurkenwerfer <stefan@gurk.dev>
 Section: utils

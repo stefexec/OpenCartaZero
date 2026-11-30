@@ -34,6 +34,7 @@ except Exception:
 # ==============================================================================
 # DISPLAY & THEME CONSTANTS (Exact OpenCarta Theme)
 # ==============================================================================
+APP_VERSION = "1.1.1"
 W, H = 320, 170
 
 BG = (0, 0, 0)               # #000000
@@ -441,6 +442,9 @@ class CartaBleManager:
         self.vibe_level = 8
         self.low_power_mode = False
         self.standby_countdown = 0
+        self.session_max_rem_sec = 0
+        self.prev_rem_sec = 0
+        self.session_reached_target = False
 
         # Dab Counters (0xaa)
         self.dab_counter_1 = 0
@@ -721,6 +725,9 @@ class CartaBleManager:
                     was_connected = self.status == "CONNECTED"
                     self.status = "DISCONNECTED"
                     self.remaining_sec = 0
+                    self.session_max_rem_sec = 0
+                    self.prev_rem_sec = 0
+                    self.session_reached_target = False
                     if was_connected and not self.user_disconnected:
                         now = time.time()
                         self.disconnect_at = now
@@ -1120,6 +1127,9 @@ class CartaBleManager:
                 pass
         self.status = "DISCONNECTED"
         self.remaining_sec = 0
+        self.session_max_rem_sec = 0
+        self.prev_rem_sec = 0
+        self.session_reached_target = False
 
     def write_packet(self, pkt: bytes, label: str = "") -> None:
         self.add_log("TX", f"{to_hex(pkt)}" + (f" // {label}" if label else ""))
@@ -1255,13 +1265,14 @@ class CartaBleManager:
             self.write_packet(pkt66, f"SAVE TABLE 0x66 P{slot}={wt}°/{ws}s")
             if self.last_known_dev:
                 self._save_device(self.last_known_dev, clean_exit=False)
-        else:
-            if action_byte == 0x00 and slot == 0:
-                self.is_manual_heat = True
-            self.wax_temp = wt
-            self.wax_timer_sec = ws
-            self.herb_temp = ht
-            self.herb_timer_sec = hs
+            return
+
+        if action_byte == 0x00 and slot == 0:
+            self.is_manual_heat = True
+        self.wax_temp = wt
+        self.wax_timer_sec = ws
+        self.herb_temp = ht
+        self.herb_timer_sec = hs
 
         pkt = pkt_cc_command(
             ht,
@@ -1352,6 +1363,29 @@ class CartaBleManager:
                 self.wax_temp = wax_temp
                 self.herb_timer_sec = herb_timer
                 self.wax_timer_sec = wax_timer
+
+            prev_rem = self.prev_rem_sec
+            if rem_sec > 0:
+                if prev_rem == 0:
+                    self.session_max_rem_sec = max(rem_sec, self.wax_timer_sec)
+                    self.session_reached_target = cur_temp >= self.wax_temp - 2
+                else:
+                    if rem_sec > prev_rem + 4:
+                        self.add_log(
+                            "INFO",
+                            f"Sesh Boost +{rem_sec - prev_rem}s ({prev_rem}s -> {rem_sec}s)",
+                        )
+                    self.session_max_rem_sec = max(self.session_max_rem_sec, rem_sec)
+                    if cur_temp >= self.wax_temp - 2:
+                        self.session_reached_target = True
+            else:
+                if prev_rem > 0:
+                    counted_down = (self.session_max_rem_sec - prev_rem) >= 5
+                    if prev_rem > 2 and not self.session_reached_target and not counted_down:
+                        self.add_log("INFO", f"Early abort in preheat ({prev_rem}s rem)")
+                self.session_max_rem_sec = 0
+                self.session_reached_target = False
+            self.prev_rem_sec = rem_sec
 
             self.battery_percent = bat
             self.is_charging = charging
@@ -1513,6 +1547,9 @@ class OpenCartaZeroApp:
         # Curve Runner State
         self.curve_running = False
         self.curve_phase = "IDLE"  # IDLE, PREHEAT, ACTIVE
+        self.curve_saw_session = False
+        self.curve_duration = 55
+        self.curve_prev_rem_sec = 0
         self.curve_elapsed = 0
         self.curve_last_sent = None
         self.curve_trace: list[tuple[int, int]] = []
@@ -1625,14 +1662,23 @@ class OpenCartaZeroApp:
     def _on_telemetry(self, cur_temp: int, wax_temp: int, rem_sec: int, is_f: bool) -> None:
         dur = max(10, max(p[0] for p in self.active_curve["pointsC"]))
         if self.curve_running:
-            if rem_sec == 0 and self.curve_phase == "ACTIVE":
+            if rem_sec == 0 and (self.curve_phase == "ACTIVE" or self.curve_saw_session):
                 self.curve_running = False
                 self.curve_phase = "IDLE"
-                self.ble.send_cc(0xAF, preset_slot=0)
+                self.curve_saw_session = False
+                self.curve_prev_rem_sec = 0
                 return
             if rem_sec > 0:
-                elapsed = max(0, dur - rem_sec)
-                self.curve_phase = "ACTIVE" if elapsed > 0 else "PREHEAT"
+                if self.curve_saw_session and rem_sec > self.curve_prev_rem_sec + 4:
+                    self.curve_duration += rem_sec - self.curve_prev_rem_sec
+                elif not self.curve_saw_session:
+                    self.curve_duration = max(dur, rem_sec)
+                self.curve_saw_session = True
+                self.curve_prev_rem_sec = rem_sec
+                eff_dur = max(dur, self.curve_duration)
+                elapsed = max(0, eff_dur - rem_sec)
+                if elapsed > 0:
+                    self.curve_phase = "ACTIVE"
                 self.curve_elapsed = elapsed
                 self.curve_trace.append((elapsed, cur_temp))
                 if len(self.curve_trace) > 120:
@@ -1641,7 +1687,7 @@ class OpenCartaZeroApp:
                 desired_c = eval_curve_temp_c(self.active_curve["pointsC"], self.active_curve["mode"], elapsed)
                 desired_u = c_to_f(desired_c) if is_f else desired_c
                 if rem_sec > 1 and desired_u != self.curve_last_sent:
-                    self.ble.send_cc(0x00, preset_slot=0, wax_temp=desired_u, wax_timer=dur)
+                    self.ble.send_cc(0x00, preset_slot=0, wax_temp=desired_u, wax_timer=eff_dur)
                     self.curve_last_sent = desired_u
 
     def start_curve_session(self) -> None:
@@ -1654,6 +1700,9 @@ class OpenCartaZeroApp:
         start_u = c_to_f(start_c) if self.ble.is_fahrenheit else start_c
         self.curve_running = True
         self.curve_phase = "PREHEAT"
+        self.curve_saw_session = False
+        self.curve_duration = dur
+        self.curve_prev_rem_sec = 0
         self.curve_elapsed = 0
         self.curve_last_sent = start_u
         self.curve_trace = [(0, self.ble.current_temp)]
@@ -1661,16 +1710,24 @@ class OpenCartaZeroApp:
         if not self.ble.is_connected:
             # Offline preview simulation
             self.ble.remaining_sec = dur
+            self.ble.session_max_rem_sec = dur
+            self.ble.prev_rem_sec = dur
             self.ble.wax_temp = start_u
             self.ble.wax_timer_sec = dur
+            self.curve_saw_session = True
+            self.curve_prev_rem_sec = dur
         self.show_toast(f"Curve Started ({dur}s)")
 
     def stop_curve_session(self) -> None:
         self.curve_running = False
         self.curve_phase = "IDLE"
+        self.curve_saw_session = False
+        self.curve_prev_rem_sec = 0
         self.ble.send_cc(0xAF, preset_slot=0)
         if not self.ble.is_connected:
             self.ble.remaining_sec = 0
+            self.ble.session_max_rem_sec = 0
+            self.ble.prev_rem_sec = 0
         self.show_toast("Curve Stopped")
 
     def step_offline_simulation(self) -> None:
@@ -1993,7 +2050,8 @@ class OpenCartaZeroApp:
         idle_sec = min(max_sleep, int(round(self.ble.standby_countdown * 2.5)))
         if self.ble.is_session_active:
             idle_txt = f"SESH {self.ble.remaining_sec}s"
-            idle_frac = self.ble.remaining_sec / float(max(1, self.ble.wax_timer_sec))
+            sesh_denom = max(1, self.ble.wax_timer_sec, self.ble.session_max_rem_sec)
+            idle_frac = max(0.0, min(1.0, self.ble.remaining_sec / float(sesh_denom)))
             bar_col = DANGER
         elif self.ble.standby_countdown > 0:
             idle_txt = f"IDLE {idle_sec // 60}:{idle_sec % 60:02d}"
@@ -2195,7 +2253,7 @@ class OpenCartaZeroApp:
         pad_l, pad_r, pad_t, pad_b = 28, 8, 8, 13
         pw = gw - pad_l - pad_r
         ph = gh - pad_t - pad_b
-        dur = float(max(10, max(p[0] for p in c["pointsC"])))
+        dur = float(max(10, max(p[0] for p in c["pointsC"]), self.curve_duration if self.curve_running else 0))
         pts_u = [c_to_f(p[1]) if is_f else p[1] for p in c["pointsC"]]
         base_min = 390.0 if is_f else 200.0
         base_max = 500.0 if is_f else 260.0
@@ -2241,6 +2299,9 @@ class OpenCartaZeroApp:
             for pt_t, pt_c in s_pts:
                 tu = c_to_f(pt_c) if is_f else pt_c
                 curve_pts.append((x_of(pt_t), y_of(tu)))
+            if s_pts and s_pts[-1][0] < dur:
+                last_u = c_to_f(s_pts[-1][1]) if is_f else s_pts[-1][1]
+                curve_pts.append((x_of(dur), y_of(last_u)))
         if len(curve_pts) >= 2:
             pygame.draw.lines(s, BLUE, False, curve_pts, 2)
 
@@ -2795,6 +2856,8 @@ class OpenCartaZeroApp:
             self.ble.send_cc(0xAF)
             if not self.ble.is_connected:
                 self.ble.remaining_sec = 0
+                self.ble.session_max_rem_sec = 0
+                self.ble.prev_rem_sec = 0
             self.show_toast("Session Stopped (0xaf)")
         else:
             if self.ble.is_connected and not self.ble.has_atomizer:
@@ -2803,6 +2866,8 @@ class OpenCartaZeroApp:
             self.ble.send_cc(0xA5)
             if not self.ble.is_connected:
                 self.ble.remaining_sec = self.ble.wax_timer_sec
+                self.ble.session_max_rem_sec = self.ble.wax_timer_sec
+                self.ble.prev_rem_sec = self.ble.wax_timer_sec
             self.show_toast(f"Heating to {self.ble.wax_temp}{self.ble.unit_str} (0xa5)")
 
     def _key_tab_curves(self, code: int) -> None:

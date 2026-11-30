@@ -1,6 +1,6 @@
 # Focus V Carta Sport — BLE Protocol Reference
 
-Reverse-engineered from `btsnoop_hci_261111_231847.log` (and subsequent charging / no-atomizer captures) against a Focus V Carta Sport (Telink Semiconductor BLE SoC). Verified compatible with **Carta Sport** and **Carta 2**.
+Reverse-engineered from `btsnoop_hci_261111_231847.log`, `btsnoop_hci_261118_234246.log`, `btsnoop_hci_261130_203712.log` (and charging / no-atomizer / boost / abort captures) against a Focus V Carta Sport (Telink Semiconductor BLE SoC). Verified compatible with **Carta Sport** and **Carta 2**.
 
 ---
 
@@ -146,7 +146,9 @@ Configures one of the 5 LED preset slots (`0xe0` = Slot 1 .. `0xe4` = Slot 5), i
 
 ### 3.4a Write / Save Preset Table to Flash (`0x66`, 19 bytes)
 
-Persists all 5 heating preset slots (`Slot 1`..`Slot 5`) to the Carta's non-volatile flash (updating the `0x22` and `0x33` tables returned on subsequent `0xdd` syncs). Note that `0xcc` only updates the live heating registers and does **not** persist preset tables to flash across reconnections.
+Persists all 5 heating preset slots (`Slot 1`..`Slot 5`) to the Carta's non-volatile flash (updating the `0x22` and `0x33` tables returned on subsequent `0xdd` syncs).
+
+> **Important (`btsnoop_hci_261130_203712.log`):** When saving a preset in the preset editor, the official Focus V app sends **exclusively `0x66`** and **never** sends a trailing `0xcc` packet afterwards. Sending `0xcc` right after `0x66` overwrites/interferes with the flash save on the Carta. `0xcc` is strictly reserved for live manual temperature/timer scrubbing (`Byte 12 = 0x00`, `Byte 13 = 0x00`) and session start/stop (`Byte 13 = 0xa5` / `0xaf`).
 
 **Captured Packets (`btsnoop_hci_261118_234246.log`):**
 - Frame 1346: `66 13 00 e3 2f 01 01 37 01 0c 32 01 17 2d 01 28 28 22 66` (`P1=227°C/47s`, `P2=257°C/55s`, `P3=268°C/50s`, `P4=279°C/45s`, `P5=296°C/40s`)
@@ -169,7 +171,7 @@ Persists all 5 heating preset slots (`Slot 1`..`Slot 5`) to the Carta's non-vola
 
 ### 3.4b Set Live Temperature / Start & Stop Session (`0xcc`, 16 bytes)
 
-Used to adjust target temperatures/timers, save them to a preset slot, start a heating session (`Byte 13 = 0xa5`), and stop/cancel an active session (`Byte 13 = 0xaf`).
+Used for live manual target temperature/timer scrubbing (`Byte 12 = 0x00`, `Byte 13 = 0x00`), starting a heating session (`Byte 13 = 0xa5`), and stopping/cancelling an active session (`Byte 13 = 0xaf`). Do **not** send `0xcc` after `0x66` when saving a preset to flash.
 
 **Captured Start + Stop Sequence (Frames 24589 & 24636):**
 - **Start Session (`2147.918s`, Frame 24589):**
@@ -187,8 +189,8 @@ Used to adjust target temperatures/timers, save them to a preset slot, start a h
 | `7..8` | `0x00b4` | Dry Herb Session Timer (`180` seconds) |
 | `9..10` | `0x0037`, `0x0032` | **Concentrate Session Timer** (`55`s, `50`s) |
 | `11` | `0x00` | Reserved (`0x00`) |
-| `12` | `0x00`..`0x05` | **Preset Slot** (`0x00` while scrubbing/previewing, `0x01`–`0x05` to apply/save to preset) |
-| `13` | `0x00`, `0xa5`, `0xaf` | **Session Action:**<br>• `0x00` = Configure / save preset only<br>• **`0xa5` = Start Session**<br>• **`0xaf` = Stop / Cancel Session** |
+| `12` | `0x00`..`0x05` | **Preset Slot** (`0x00` for live manual scrubbing / curve control, `0x01`–`0x05` active preset slot on session start/stop; persistent preset saves use `0x66` alone) |
+| `13` | `0x00`, `0xa5`, `0xaf` | **Session Action:**<br>• `0x00` = Live manual target/timer update (`Byte 12 = 0x00`)<br>• **`0xa5` = Start Session**<br>• **`0xaf` = Stop / Cancel Session** |
 | `14` | `0x00` | Reserved (`0x00`) |
 | `15` | `0xcc` | Trailer (`0xcc`) |
 
@@ -265,7 +267,7 @@ When reconnecting after a session, the app fetches and clears any un-synced sess
 | `2` | `0x40`, `0x00` | **Device Status / Atomizer Flags:** Bit 6 (`0x40`) = Atomizer attached (`0x00` = No atomizer attached) |
 | `3` | `0x22`, `0x11` | **Active Temperature Unit:** `0x22` = **°C**, `0x11` = **°F** |
 | `4` | `0x00`..`0x03`, `0x11` | **Active Heating Preset** (`0x01`–`0x05` = Preset 1–5, `0x00` = manual/unsaved, `0x11` = initial standby) |
-| `5` | `0x00`..`0x37` | **Remaining Session Time (seconds)** (`0x00` when idle; holds `0x37` = 55s during pre-heat, then counts down `54`..`0` once target temp is reached) |
+| `5` | `0x00`..`0x4b` | **Remaining Session Time (seconds):**<br>• `0x00` when idle; holds preset duration (e.g. `0x2d` = 45s or `0x37` = 55s) during pre-heat, then counts down to `0` once target temp is reached.<br>• **Hardware Double-Click (`+10s` Sesh Boost):** Double-clicking the Carta button during an active session adds `+10s` directly to `Byte 5` (e.g. `45s → 55s`), while `Byte 15` (`Concentrate Target Timer`) stays at the preset duration (`45s`).<br>• **Hardware Single-Click Abort:** Cancelling on the device immediately resets `Byte 5` to `0x00`; if aborted during pre-heat before reaching target temperature, the `0xaa` dab counters are **not** incremented. |
 | `6..7` | `0x000e`..`0x00e7` (°C)<br>`0x005d` (°F) | **Current Atomizer Temperature** (in active unit: °C when `Byte 3 == 0x22`, °F when `Byte 3 == 0x11`) |
 | `8..9` | `0x00a5` (165°C)<br>`0x0149` (329°F) | **Dry Herb Target Temperature** (in active unit) |
 | `10..11` | `0x00e1`..`0x00eb` (°C)<br>`0x01be` (446°F) | **Concentrate Target Temperature** (in active unit) |
